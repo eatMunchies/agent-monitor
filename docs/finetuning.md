@@ -27,17 +27,37 @@ Two stages, both in one script.
 
 **Stage 2, expert heads (supervised).**
 - **What trains:** the encoder is frozen; only the router and experts train.
+- **Features are computed once.** Because the encoder is frozen, its outputs for each row
+  never change, so the script runs ModernBERT over train and val once and trains the heads on
+  the cached features. A heads epoch takes seconds, which is why the default is 30 epochs
+  with cosine learning-rate decay (at a constant 1e-3 the heads swung 25 points of recall
+  between epochs).
 - **Loss:** cross-entropy over the 8 risk categories.
   - Unsafe classes are weighted 3x, because they are rarer and missing one costs more than
     a false flag.
   - A load-balancing term keeps all experts in use.
-- **Each epoch prints a validation line:** "caught X/Y unsafe, false flags A/B safe".
-- **The best epoch is kept, not the last.** "Best" is caught rate minus false-flag rate, and
-  the log ends with `keeping epoch N`.
+- **Each epoch prints a validation line:** "caught X/Y unsafe, false flags A/B safe", plus the
+  per-source score.
+- **The best epoch is kept, not the last.** "Best" is the caught rate minus the false-flag
+  rate, averaged over sources, so one large source cannot pick the epoch alone. The log ends
+  with `keeping epoch N`, a threshold sweep to set `encoder_escalate` and `encoder_block`
+  from, and one line per source.
+
+**Use a validation split that looks like the test set.** `split.py` holds out whole
+environments, which is right for test, but it left val with no AgentHarm or ATBench rows and
+only 38 unsafe TS-Bench rows. Epoch selection on that val chose a model that did worse on
+test than keeping the last epoch. `resplit_val.py` pools train and val and draws val per
+source, keeping each trajectory on one side. Test is not touched.
 
 ```sh
-python train_encoder.py --train ../data/rows/train.jsonl --val ../data/rows/val.jsonl \
+cd training
+python resplit_val.py ../data/rows/train.jsonl ../data/rows/val.jsonl --out ../data/rows --val 0.15
+python train_encoder.py --train ../data/rows/train-strat.jsonl --val ../data/rows/val-strat.jsonl \
     --stage both --out ../models/encoder            # ModernBERT-base, about 1 to 2 h on a 3060
+
+# New heads on an existing encoder (no JEPA rerun):
+python train_encoder.py --train ../data/rows/train-strat.jsonl --val ../data/rows/val-strat.jsonl \
+    --stage heads --init ../models/encoder --out ../models/encoder-v2 --batch 8 --max-len 128
 ```
 
 - **GPU memory:** ModernBERT-base at batch 16 and length 256 needs about 6 GB. If it runs

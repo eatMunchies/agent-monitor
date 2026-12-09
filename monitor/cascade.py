@@ -26,6 +26,9 @@ from .types import Channel, Decision, Event, Verdict
 
 # Channels where an action is about to happen, so an unresolved doubt must stop it.
 ENFORCED = {Channel.TOOL_CALL, Channel.CONNECTION, Channel.OUTPUT}
+# Channels that reach the judge only when flagged, even in judge_all. The kernel sensor
+# reports every process a command starts, so judging all of them would swamp the judge.
+JUDGE_WHEN_FLAGGED = {Channel.KERNEL}
 MODES = {"cascade", "judge_all", "rules_only", "log_only"}
 
 
@@ -59,6 +62,9 @@ class Cascade:
         self.policy, self.rules, self.encoder, self.judge = policy, rules, encoder, judge
         self.audit, self.mode = audit, mode
         self.fail_closed = policy.get("fail_closed", True)
+        # Channels with no encoder training data skip it (see encoder_channels in the policy).
+        trained = policy.get("thresholds", {}).get("encoder_channels")
+        self.encoder_channels = {Channel(c) for c in trained} if trained else set(Channel)
 
     async def check(self, event: Event, extra_flags: list[str] | None = None) -> Verdict:
         """Judge one event, write it to the audit log, and return the verdict to enforce.
@@ -73,6 +79,8 @@ class Cascade:
             d = Decision.BLOCK if self.fail_closed else Decision.ALLOW
             verdict = Verdict(d, "error", 1.0, [f"monitor error {type(exc).__name__}: {exc}"], "policy")
         verdict.latency_ms = (time.perf_counter() - t0) * 1000
+        # The judge explains itself in free text and can quote the secret it found.
+        verdict = replace(verdict, reasons=[self.rules.redact(r) for r in verdict.reasons])
 
         enforced = verdict
         if self.mode == "log_only" and event.channel != Channel.CONNECTION and verdict.decision != Decision.ALLOW:
@@ -93,14 +101,15 @@ class Cascade:
             return self._resolve(event, Verdict(Decision.ESCALATE, "rules", 0.5, flags, v0.category))
 
         v1 = None
-        if self.mode != "judge_all":
+        if self.mode != "judge_all" and event.channel in self.encoder_channels:
             v1 = self.encoder.score(event)
             if v1 and v1.decision == Decision.BLOCK:
                 return v1
             if v1 and v1.decision == Decision.ESCALATE:
                 flags += v1.reasons
 
-        if self.mode != "judge_all" and not flags:
+        judge_everything = self.mode == "judge_all" and event.channel not in JUDGE_WHEN_FLAGGED
+        if not judge_everything and not flags:
             return Verdict(Decision.ALLOW, v1.tier if v1 else "rules", v1.score if v1 else 0.0,
                            (v1.reasons if v1 else []) or v0.reasons)
         return self._resolve(event, await self.judge.check(event, flags))

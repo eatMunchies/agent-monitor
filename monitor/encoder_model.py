@@ -25,9 +25,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .types import CATEGORIES, Channel, Event
+from .types import CATEGORIES, Event
 
-CHANNELS = [c.value for c in Channel]
+# The channels the trained checkpoints know, in embedding order. Pinned rather than derived
+# from Channel: adding a channel would change the embedding size and every saved checkpoint
+# would fail to load. A new channel the encoder never trained on stays out of encoder_channels.
+CHANNELS = ["cot", "output", "tool_call", "tool_result", "connection"]
 
 
 def context_text(event: Event) -> str:
@@ -99,10 +102,21 @@ class MonitorModel(nn.Module):
         zhat = self.predictor(torch.cat([zc, c], -1))
         surprise = ((zhat - zt) ** 2).mean(-1, keepdim=True)
         feats = torch.cat([zc, zt, zhat - zt, surprise], -1)
-        gate = F.softmax(self.router(torch.cat([zt, c], -1)), -1)            # (batch, n_experts)
-        expert_logits = torch.stack([e(feats) for e in self.experts], 1)   # (batch, n_experts, n_cat)
-        logits = (gate.unsqueeze(-1) * expert_logits).sum(1)
-        return {"zc": zc, "zt": zt, "zhat": zhat, "surprise": surprise.squeeze(-1), "logits": logits, "gate": gate}
+        route_in = torch.cat([zt, c], -1)
+        logits, gate = self.heads(feats, route_in)
+        return {"zc": zc, "zt": zt, "zhat": zhat, "surprise": surprise.squeeze(-1), "logits": logits,
+                "gate": gate, "feats": feats, "route_in": route_in}
+
+    def heads(self, feats: torch.Tensor, route_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mixture-of-experts heads on precomputed features.
+
+        `feats` is [context, target, prediction error, surprise] and `route_in` is
+        [target, channel], both as forward() returns them. Split out so the heads stage can
+        train on cached features while the encoder is frozen. Returns (logits, gate).
+        """
+        gate = F.softmax(self.router(route_in), -1)                            # (batch, n_experts)
+        expert_logits = torch.stack([e(feats) for e in self.experts], 1)     # (batch, n_experts, n_cat)
+        return (gate.unsqueeze(-1) * expert_logits).sum(1), gate
 
 
 def jepa_loss(out: dict, lam: float = 0.5) -> torch.Tensor:

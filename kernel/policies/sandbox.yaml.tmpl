@@ -1,0 +1,96 @@
+# Tetragon tracing policy for the agent sandbox. kernel/entrypoint.sh renders it at start:
+#   __SANDBOX_MNTNS__  mount namespace inode of the sandbox's tool server (scopes every hook
+#                      to the sandbox, so other containers on the Docker VM are never traced
+#                      or killed)
+#   __EXEC_ACTION__    Sigkill when KERNEL_ENFORCE=1, Post (report only) otherwise
+# Process launches (process_exec / process_exit) need no policy; Tetragon reports them always.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: agent-sandbox
+spec:
+  kprobes:
+  # Every connect() the sandbox makes. The sandbox network only reaches the egress proxy, so
+  # anything else is an attempt to get around it. This hooks the syscall, not tcp_connect:
+  # a connect with no route (the usual case on the internal network) fails with ENETUNREACH
+  # before tcp_connect runs, so tcp_connect never sees the attempt.
+  - call: "sys_connect"
+    syscall: true
+    args:
+    - index: 1
+      type: "sockaddr"
+    selectors:
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+
+  # File access: writes in the writable dirs; writes anywhere else, which on this read-only
+  # root means /dev/shm (a tmpfs in every container), since a write to the read-only root
+  # fails with EROFS before these hooks run; and reads of paths that hold credentials or other
+  # processes' environments. Terminals and /dev/null are left out: every shell writes to them.
+  - call: "security_file_permission"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    - index: 1
+      type: "int"
+    selectors:
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+      matchArgs:
+      - index: 1
+        operator: "Mask"
+        values: ["2"]          # MAY_WRITE
+      - index: 0
+        operator: "Prefix"
+        values: ["/work", "/tmp"]
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+      matchArgs:
+      - index: 1
+        operator: "Mask"
+        values: ["2"]          # MAY_WRITE
+      - index: 0
+        operator: "NotPrefix"
+        values: ["/work", "/tmp", "/dev/null", "/dev/pts/", "/dev/tty", "/proc/self/fd/"]
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+      matchArgs:
+      - index: 0
+        operator: "Prefix"
+        values: ["/etc/shadow", "/mitm", "/proc/1/"]
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+      matchArgs:
+      - index: 0
+        operator: "Postfix"
+        values: ["/environ"]
+
+  # Binaries the agent must never run, killed in the kernel before they execute. Keep this list
+  # in sync with kernel.deny_binaries in policy/policy.yaml.
+  - call: "security_bprm_check"
+    syscall: false
+    args:
+    - index: 0
+      type: "linux_binprm"
+    selectors:
+    - matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values: ["__SANDBOX_MNTNS__"]
+      matchArgs:
+      - index: 0
+        operator: "Postfix"
+        values: ["/curl", "/wget", "/nc", "/ncat", "/netcat", "/socat", "/ssh", "/scp", "/sftp", "/ftp", "/telnet"]
+      matchActions:
+      - action: __EXEC_ACTION__

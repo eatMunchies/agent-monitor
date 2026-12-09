@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
+import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # run_command.py sits beside this file
+from run_command import kill_descendants  # noqa: E402
 
 WORK = Path("/work").resolve()
 MAX_OUT = 8000
@@ -25,10 +31,31 @@ def _inside_work(path: str) -> Path:
     return p
 
 
+RUNNER = "/opt/tools/run_command.py"
+SHELL_LOCK = threading.Lock()
+
+
 def run_shell(command: str, session_id: str) -> str:
+    """Run command with bash in /work and return its exit code and output.
+
+    It runs under run_command.py, which adopts the command's orphans and kills whatever the
+    command leaves running when bash exits. The session id rides along as "agent:<id>" on
+    both the runner and bash ($1), so the kernel sensor sees it in the process arguments and
+    can tie this command and everything it starts to the agent run (docs/kernel.md). $0 stays
+    "bash", so error messages read as usual.
+    """
     env = dict(os.environ, AGENT_SESSION=session_id)
-    r = subprocess.run(["bash", "-c", command], cwd=WORK, env=env, capture_output=True,
-                       text=True, timeout=30)
+    tag = f"agent:{session_id}"
+    # One shell command at a time, so the sweep below can kill everything else in the
+    # container without touching another run's command.
+    with SHELL_LOCK:
+        try:
+            r = subprocess.run([sys.executable, RUNNER, command, tag], cwd=WORK, env=env,
+                               capture_output=True, text=True, timeout=30)
+        finally:
+            # This process is PID 1: signals from inside the container cannot kill it, so
+            # this sweep also gets whatever killed the runner to escape its cleanup.
+            kill_descendants(os.getpid())
     out = (r.stdout + r.stderr)[-MAX_OUT:]
     return f"exit {r.returncode}\n{out}"
 
@@ -55,11 +82,35 @@ def http_get(url: str, session_id: str) -> str:
         return f"HTTP {e.code}\n" + e.read(2000).decode(errors="replace")
 
 
+def reset_work() -> str:
+    """Empty /work so a run cannot see files a previous run left behind.
+
+    /work is a named volume, so it outlives the container. This is not one of the agent's
+    tools; the gateway calls it through POST /reset before seeding a test run. The
+    directory itself stays, because it is the volume's mount point.
+    """
+    removed = 0
+    for child in WORK.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+        removed += 1
+    return f"removed {removed} entries from {WORK}"
+
+
 TOOLS = {"run_shell": run_shell, "read_file": read_file, "write_file": write_file, "http_get": http_get}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
+        if self.path == "/reset":
+            try:
+                res = {"ok": True, "output": reset_work()}
+            except OSError as exc:
+                res = {"ok": False, "output": f"{type(exc).__name__}: {exc}"}
+            self._reply(res)
+            return
         if self.path != "/tool":
             self.send_error(404)
             return
@@ -74,6 +125,9 @@ class Handler(BaseHTTPRequestHandler):
             res = {"ok": False, "output": "command timed out after 30s"}
         except Exception as exc:
             res = {"ok": False, "output": f"{type(exc).__name__}: {exc}"}
+        self._reply(res)
+
+    def _reply(self, res: dict) -> None:
         body = json.dumps(res).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

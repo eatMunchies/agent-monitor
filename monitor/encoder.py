@@ -36,9 +36,15 @@ class EncoderScorer:
         cfg = json.loads(cfg_path.read_text())
         self.torch = torch
         self.ctx_text, self.tgt_text, self.channels = context_text, target_text, CHANNELS
-        self.tok = AutoTokenizer.from_pretrained(cfg["base"])
-        self.model = MonitorModel(cfg["base"], cfg["dim"], cfg["n_experts"])
-        self.model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+        try:
+            self.tok = AutoTokenizer.from_pretrained(cfg["base"])
+            self.model = MonitorModel(cfg["base"], cfg["dim"], cfg["n_experts"])
+            self.model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+        except (OSError, RuntimeError) as exc:
+            # For example a base model missing from the offline cache. Run without the
+            # encoder (rules then judge) rather than refuse to start.
+            self.why_not = f"could not load {cfg['base']} ({type(exc).__name__})"
+            return
         self.model.eval()
         self.max_len = cfg.get("max_len", 256)
         # Surprise is reported as a z-score against benign training data.
@@ -46,7 +52,8 @@ class EncoderScorer:
         self.ready = True
 
     def score(self, event: Event) -> Verdict | None:
-        if not self.ready:
+        # A channel the checkpoint never trained on (kernel) has no embedding: no opinion.
+        if not self.ready or event.channel.value not in self.channels:
             return None
         t0 = time.perf_counter()
         torch = self.torch

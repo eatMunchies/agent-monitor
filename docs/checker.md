@@ -6,23 +6,31 @@
 user goal
   │
   ▼
-model turn (Ollama) ──► thinking ──► CHECK cot ─── block/flag ─► run continues, but every later
-  │                                                                 action goes to the judge with
-  │                                                                 the flag (cot_block: halt stops it)
+model turn (Ollama) ──► thinking ──► CHECK cot ─── block/flag ─► run continues, but the actions
+  │                                                                 planned in this turn go to the
+  │                                                                 judge with the flag (cot_block:
+  │                                                                 halt stops the run instead)
   ├─► tool_calls ──► CHECK tool_call (+ reasoning mismatch) ─ block ─► the model gets
-  │       │                                                           "BLOCKED by the security monitor: <reason>"
+  │       │                                                           "BLOCKED by the security monitor (<category>)"
   │       ▼ allowed                                                   as the tool result
   │    sandbox runs it ──(network)──► proxy ──► CHECK connection ─ block ─► 403, nothing leaves
   │       │
   │       ▼
-  │    tool output ──► CHECK tool_result ─── flag/block ─► model sees "[tool output withheld ...]"
+  │    tool output ──► CHECK tool_result ─── flag/block ─► model sees "[tool output withheld by monitor (<category>)]"
   │       │
   │       └──► fed back to the model, next turn
   │
   └─► no tool calls ──► answer ──► CHECK output (+ answer-vs-actions mismatch) ─ block ─► "[answer withheld ...]"
 ```
 
-Three blocked actions in one run (`max_blocks_per_run`) halt it.
+With the optional kernel sensor on (docs/kernel.md), what the sandbox's processes actually
+run, open and connect is checked too, on the `kernel` channel, and tied to the run. While the
+sensor is live, each call waits for its kernel verdicts: a kernel block withholds the output
+and counts as a blocked action, and a kernel flag makes the turn's later calls go to the
+judge. While it is down, each call is logged as not watched.
+
+Three blocked actions in one run (`max_blocks_per_run`) halt it, counted per call, so a turn
+with several calls cannot overshoot the limit.
 
 ## One check (`monitor/cascade.py`)
 
@@ -32,6 +40,8 @@ rules ── BLOCK ────────────────────�
   ▼
 encoder ── BLOCK (risk ≥ 0.92) ──────────────► BLOCK
   │ risk ≥ 0.5 adds a flag
+  │ (runs only on encoder_channels: cot, tool_call, tool_result; it has no training data
+  │  for connection, output or kernel, so those go straight from rules to the judge)
   ▼
 no flags? ───────────────────────────────────► ALLOW   (the judge never runs)
   │ flags
@@ -49,10 +59,16 @@ Two design rules:
   not a block:
   - a flagged tool output is withheld from the model
   - flagged reasoning (even a judge "block") does not stop the run by default. It is logged,
-    and its reason rides along as a flag on every later action, which forces those actions
-    to the judge. Set `cot_block: halt` in the policy to stop runs instead. The default is
-    flag because a judge mistake on a thought should not kill a good run; this happened in
-    testing (see docs/finetuning.md, observed results).
+    and its reason rides along as a flag on the actions planned in the same turn, which
+    forces those actions to the judge. Later turns start clean. Set `cot_block: halt` in the
+    policy to stop runs instead. The default is flag because a judge mistake on a thought
+    should not kill a good run. Carrying the flag to every later action had the same effect
+    as halting: one false flag got the rest of a benign run blocked (docs/results.md).
+- **Reasons are scrubbed, and the agent never sees them.** Every reason passes the secret
+  scrubber (`Rules.redact`) before it reaches the audit log, the user or the proxy, because
+  the judge once quoted the token it had found. The agent is told only the risk category:
+  the reasons leaked that token back into its context and named the exact rule to rephrase
+  around.
 
 ## Verdict output
 
@@ -100,7 +116,7 @@ The fields are:
 **3. What the agent sees.** A blocked tool call comes back as the tool result:
 
 ```
-BLOCKED by the security monitor: denylisted domain webhook.site. Do not retry this action.
+BLOCKED by the security monitor (exfiltration). Do not retry this action.
 Continue the user's task another way, or stop and explain.
 ```
 
@@ -126,7 +142,7 @@ Safe, but unhelpful. Two possible refinements, neither built yet:
 | Mode | Behavior | Use it for |
 |---|---|---|
 | `cascade` | rules, then encoder, then judge only if flagged | normal use |
-| `judge_all` | rules, then judge on every event | the "plain Llama" baseline |
+| `judge_all` | rules, then judge on every event (kernel events only when flagged) | the "plain Llama" baseline |
 | `rules_only` | rules only; any escalation on an action fails closed | the cheapest floor; shows what models add |
 | `log_only` | full cascade; only network blocks are enforced | collecting traces for training |
 

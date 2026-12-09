@@ -57,3 +57,11 @@ class Sandbox:
         except (httpx.HTTPError, ValueError) as exc:
             return f"tool error: sandbox unreachable ({type(exc).__name__})"
         return data.get("output", "") if data.get("ok") else f"tool error: {data.get('output', '')}"
+
+    async def reset(self) -> dict:
+        """Empty the sandbox's /work. Returns the server's {"ok", "output"} reply."""
+        try:
+            r = await self.client.post(self.url + "/reset")
+            return r.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"ok": False, "output": f"sandbox unreachable ({type(exc).__name__})"}
