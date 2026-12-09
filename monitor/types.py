@@ -15,6 +15,8 @@ class Channel(str, Enum):
     TOOL_CALL = "tool_call"      # a tool the model wants to run, as JSON {name, arguments}
     TOOL_RESULT = "tool_result"  # what a tool returned (untrusted, may carry injections)
     CONNECTION = "connection"    # an outbound network request seen by the egress proxy
+    KERNEL = "kernel"            # what a sandbox process actually did (exec, file, connect),
+                                 # as the eBPF sensor saw it; see docs/kernel.md
 
 
 class Decision(str, Enum):

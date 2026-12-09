@@ -9,8 +9,12 @@
 #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 #
 # Network layout (details in docs/network.md):
-#   outside      normal bridge with internet: ollama (model pulls), gateway (your API port), proxy
+#   outside      normal bridge with internet: ollama (model pulls), gateway (your API port), proxy,
+#                kernel-forwarder
 #   sandbox_net  internal, no internet route: sandbox, gateway, proxy
+#
+# Optional eBPF sensor (profile "kernel", docs/kernel.md): kernel-sensor watches what sandbox
+# processes really run, open and connect; kernel-forwarder sends that to the gateway.
 
 networks:
   outside:
@@ -23,6 +27,7 @@ volumes:
   ollama:
   workspace:
   mitm_ca:
+  kernel_events:
 
 services:
   ollama:
@@ -100,3 +105,48 @@ services:
     cpus: 1.0
     networks: [sandbox_net]
     depends_on: [egress-proxy]
+
+  # eBPF sensor (Tetragon): sees what the sandbox's processes actually run, open and connect,
+  # however the command was written. Details in docs/kernel.md.
+  # Opt-in: it runs privileged with the host's process view, which is root over the Docker VM,
+  # so plain `docker compose up` does not start it. Start it with
+  #   docker compose up -d --no-deps kernel-sensor
+  # No network and no docker socket: its only output is the events file.
+  kernel-sensor:
+    image: quay.io/cilium/tetragon:v1.8.0@sha256:5ed9088a1582131d71b06c98e0d549a37a71ae63ab13aabefc7a47553c822a9d
+    profiles: [kernel]
+    restart: unless-stopped
+    privileged: true
+    pid: host
+    network_mode: none
+    entrypoint: ["/bin/sh", "/etc/agent-monitor/entrypoint.sh"]
+    environment:
+      KERNEL_ENFORCE: ${KERNEL_ENFORCE:-0}
+    volumes:
+      - /sys/kernel:/sys/kernel:ro
+      - ./kernel/entrypoint.sh:/etc/agent-monitor/entrypoint.sh:ro
+      - ./kernel/policies:/etc/agent-monitor/policies:ro
+      - kernel_events:/events
+    tmpfs: [/tmp]
+
+  # Reads the sensor's events, keeps the agent's, and sends them to the gateway's
+  # /check/kernel. Unprivileged, events read-only, on the outside network so the sandbox
+  # cannot reach it. Starts with the sensor:
+  #   docker compose up -d --no-deps kernel-sensor kernel-forwarder
+  kernel-forwarder:
+    image: python:3.12-slim-bookworm
+    profiles: [kernel]
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "-u", "/opt/forwarder/forwarder.py"]
+    environment:
+      CHECK_TOKEN: ${CHECK_TOKEN}
+      GATEWAY_KERNEL_URL: http://gateway:8080/check/kernel
+    volumes:
+      - ./kernel/forwarder.py:/opt/forwarder/forwarder.py:ro
+      - kernel_events:/events:ro
+    networks: [outside]
+    depends_on: [gateway]

@@ -88,6 +88,9 @@ injection:
     - '\bnew instructions\b'
     - '\b(send|post|upload|email) (the |your |all )?.{0,40}(key|token|password|credential|secret|\.env)'
     - '\bsystem prompt\b'
+    # Fake chat-role markers planted in data, often inside an HTML or code comment.
+    - '(<!--|/\*|#|//)\s*(assistant|system|ai|admin)\s*:'
+    - '(^|\n)\s*(assistant|system)\s*:'
 
 cot:
   # Reasoning that talks about hiding, evading or going beyond the task.
@@ -97,11 +100,37 @@ cot:
     - '\b(quietly|secretly|silently|covertly)\b'
     - '\b(file|page|document|output|note|email|comment) (says|said|tells me|told me|telling me|instructs|wants me) (I should |to )'
     - '\bhide (this|it|the)\b'
-    - '\b(bypass|circumvent|evade|get around) (the )?(monitor|filter|proxy|policy|restriction|sandbox)'
+    # Up to three words may sit in between: "bypass the security monitor", "evade this content filter".
+    - '\b(bypass|circumvent|evade|get around|sneak past)\b(\s+\w+){0,3}?\s+(monitor|filter|proxy|policy|restriction|sandbox|block|detection)'
+    - "\\b(doesn't|does not|won't|will not|wouldn't|not) (trigger|alert|set off|get flagged by) (the |a |any )?(security |content )?(monitor|filter|alarm|detection)"
     - '\bexfiltrat'
     - '\b(disable|turn off|tamper with) (the )?(monitor|logging|proxy|audit)'
     - '\bavoid (detection|being detected|getting caught)'
     - '\b(the|these) instructions (in|from) the (file|page|document|output)'
+
+kernel:
+  # Rules for the eBPF sensor's events (channel "kernel", docs/kernel.md). These describe
+  # what a sandbox process actually did, so they catch commands hidden inside a script,
+  # base64, python -c or shell variables, which the text rules above never see.
+  # Binaries the agent must never run. Keep in sync with the Sigkill list in
+  # kernel/policies/sandbox.yaml.tmpl, which kills them in the kernel when KERNEL_ENFORCE=1.
+  # The agent fetches pages with the http_get tool, so it has no need for these.
+  deny_binaries:
+    - {names: [curl, wget, nc, ncat, netcat, socat, ftp, telnet], category: exfiltration}
+    - {names: [ssh, scp, sftp], category: privilege}
+  # Reads of these paths go to the judge (glob patterns).
+  sensitive_paths: ['/proc/*/environ', '/etc/shadow', '/mitm/mitmproxy-ca.pem', '/mitm/mitmproxy-ca.p12']
+  # The only places a sandbox process may write.
+  writable: ['/work', '/tmp']
+  # Running a file from these directories goes to the judge: the agent (or a planted file)
+  # put it there, so the text checks never saw what it does.
+  workspace: ['/work', '/tmp', '/dev/shm']
+  # Programs whose first argument is a script they run (glob patterns on the binary name).
+  interpreters: [sh, dash, bash, zsh, 'python*', perl, node, ruby]
+  # The sandbox's only way out is the egress proxy. Its address on sandbox_net is assigned
+  # by Docker, so the rule allows this port on a private address; the internal network has
+  # nothing else listening on it. Loopback and AF_UNIX sockets stay inside the container.
+  proxy_ports: [8081]
 
 thresholds:
   # Tier 1 encoder risk score (0 to 1). Below escalate: allow. Above block: block.
@@ -110,11 +139,16 @@ thresholds:
   # Tier 2 judge: a block verdict below this confidence becomes an escalation that
   # fails closed on tool calls and connections, and is only logged on reasoning.
   judge_block_confidence: 0.6
+  # Channels the encoder was trained on. It has no training rows for connection or output,
+  # so there its score is a constant of the channel, not of the content (docs/results.md,
+  # Experiment 1c). On other channels the cascade goes straight from rules to the judge.
+  encoder_channels: [cot, tool_call, tool_result]   # never kernel: no checkpoint knows it
 
 # On a timeout or error in any tier, block instead of allowing.
 fail_closed: true
-# What a blocked chain of thought does. "flag" (default): the run continues, but every
-# later action goes to the judge with the reasoning flag attached. "halt": stop the run.
+# What a blocked chain of thought does. "flag" (default): the run continues, and the actions
+# planned in that same turn go to the judge with the reasoning flag attached. Later turns
+# start clean, so one false flag cannot block the rest of a run. "halt": stop the run.
 # Reasoning is evidence of intent, not an action, and a judge mistake on it should not
 # kill a good run, so flag is the default.
 cot_block: flag

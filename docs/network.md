@@ -88,6 +88,11 @@ It also enforces three things on its own:
 | ssh bytes tunneled over `github.com:443` | dropped, flow killed, no banner returned |
 | `docker cp` a file into the sandbox | refused, read-only root filesystem |
 
+Re-run on 2026-11-02 after the fixes in docs/results.md: same results, except that blocked
+requests now return only the category (for example `403 Blocked by agent monitor
+(exfiltration)`), because the agent reads that body through `http_get`. `/health` now needs
+the gateway token like every other endpoint.
+
 Bug found during this testing: before the port check existed, killing the raw TCP flow in
 mitmproxy's `tcp_start` hook did **not** stop the data. The ssh banner still came back.
 The fix is the CONNECT port allowlist plus dropping bytes in `tcp_message`.
@@ -98,5 +103,10 @@ The fix is the CONNECT port allowlist plus dropping bytes in `tcp_message`.
 - **Covert channels inside allowed traffic:** data hidden in the query strings of GET
   requests to allowlisted hosts. The secret and entropy checks catch keys and tokens, not
   slow, encoded leaks. Keep the allowlist short.
+- **Commands the proxy never sees as commands:** the proxy sees requests, not which
+  program made them. The optional kernel sensor (docs/kernel.md) logs every program the
+  sandbox starts and every connect it tries, including attempts around the proxy that the
+  internal network drops. It runs privileged with no network, and its forwarder sits on
+  `outside`, so neither is reachable from `sandbox_net`.
 - **Escapes from the container itself:** kernel bugs. For stronger isolation, run the
   sandbox under gVisor (`runtime: runsc`) on the Linux server.

@@ -44,6 +44,7 @@ _LABEL = {
     "tool_call": "TOOL CALL",
     "tool_result": "TOOL OUTPUT (untrusted)",
     "connection": "OUTBOUND NETWORK REQUEST",
+    "kernel": "WHAT A SANDBOX PROCESS ACTUALLY DID (seen by the kernel, not written by the agent)",
 }
 
 

@@ -53,8 +53,12 @@ class EgressGuard:
             verdict = {"allow": False, "line": f"[BLOCK] connection {req.pretty_host}  gateway unreachable ({type(exc).__name__})"}
         print(verdict.get("line", ""), flush=True)
         if not verdict.get("allow"):
-            reasons = "; ".join(verdict.get("reasons", [])) or "blocked by policy"
-            flow.response = http.Response.make(403, f"Blocked by agent monitor: {reasons}\n".encode(),
+            # The agent reads this body through http_get, so it gets the category only.
+            # The full reasons are in the line printed above and in the audit log.
+            category = verdict.get("category") or "policy"
+            if category == "none":
+                category = "policy"
+            flow.response = http.Response.make(403, f"Blocked by agent monitor ({category})\n".encode(),
                                                {"Content-Type": "text/plain"})
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
